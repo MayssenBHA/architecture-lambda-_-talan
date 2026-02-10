@@ -1,0 +1,38 @@
+# Data files - exclude large CSV files
+data/*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# Logs
+logs/
+*.log
+airflow/logs/
+
+# Docker volumes data
+clickhouse_data/
+postgres_data/
+hdfs_namenode/
+hdfs_datanode/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+.env.local

@@ -1,0 +1,284 @@
+version: '3.8'
+
+services:
+  # ═══════════════════════════════════════════════════════════
+  # HDFS - Data Lake (Batch Layer Storage)
+  # ═══════════════════════════════════════════════════════════
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: namenode
+    restart: always
+    ports:
+      - "9870:9870"   # Web UI
+      - "9000:9000"   # HDFS API
+    volumes:
+      - hadoop_namenode:/hadoop/dfs/name
+      - ./data:/data
+    environment:
+      - CLUSTER_NAME=lambda-cluster
+    env_file:
+      - ./config/hadoop.env
+    networks:
+      - lambda-net
+
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode
+    restart: always
+    volumes:
+      - hadoop_datanode:/hadoop/dfs/data
+    environment:
+      - SERVICE_PRECONDITION=namenode:9870
+    env_file:
+      - ./config/hadoop.env
+    networks:
+      - lambda-net
+    depends_on:
+      - namenode
+
+  # ═══════════════════════════════════════════════════════════
+  # Kafka - Streaming Platform (Speed Layer Ingestion)
+  # ═══════════════════════════════════════════════════════════
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    restart: always
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - lambda-net
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    restart: always
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    networks:
+      - lambda-net
+    depends_on:
+      - zookeeper
+
+  # ═══════════════════════════════════════════════════════════
+  # Spark - Processing Engine (Batch + Speed Layer)
+  # ═══════════════════════════════════════════════════════════
+  spark-master:
+    image: apache/spark:3.5.0
+    container_name: spark-master
+    restart: always
+    ports:
+      - "8080:8080"   # Web UI
+      - "7077:7077"   # Spark Master
+    environment:
+      - SPARK_MODE=master
+    volumes:
+      - ./spark/apps:/opt/spark-apps
+      - ./spark/conf:/opt/spark-conf
+      - ./data:/data
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    networks:
+      - lambda-net
+
+  spark-worker:
+    image: apache/spark:3.5.0
+    container_name: spark-worker
+    restart: always
+    environment:
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_WORKER_MEMORY=2G
+      - SPARK_WORKER_CORES=2
+    volumes:
+      - ./spark/apps:/opt/spark-apps
+      - ./spark/conf:/opt/spark-conf
+      - ./data:/data
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    networks:
+      - lambda-net
+    depends_on:
+      - spark-master
+
+  # ═══════════════════════════════════════════════════════════
+  # ClickHouse - Serving Layer Database
+  # ═══════════════════════════════════════════════════════════
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.1
+    container_name: clickhouse
+    restart: always
+    ports:
+      - "8123:8123"   # HTTP API
+      - "9001:9000"   # Native protocol (changed to avoid conflict with HDFS)
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./clickhouse/init:/docker-entrypoint-initdb.d
+    environment:
+      - CLICKHOUSE_DB=flights
+      - CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1
+    networks:
+      - lambda-net
+
+  # ═══════════════════════════════════════════════════════════
+  # Airflow - Orchestration
+  # ═══════════════════════════════════════════════════════════
+  airflow-postgres:
+    image: postgres:15
+    container_name: airflow-postgres
+    restart: always
+    environment:
+      - POSTGRES_USER=airflow
+      - POSTGRES_PASSWORD=airflow
+      - POSTGRES_DB=airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - lambda-net
+
+  airflow-init:
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    container_name: airflow-init
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@airflow-postgres/airflow
+      - AIRFLOW__CORE__FERNET_KEY=UKMzEm3yIuFYEq1y3-2FxPNWSVwRASpahmQ9kQfEr8E=
+      - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=false
+      - AIRFLOW__CORE__LOAD_EXAMPLES=false
+      - AIRFLOW__WEBSERVER__EXPOSE_CONFIG=true
+      - _AIRFLOW_DB_MIGRATE=true
+      - _AIRFLOW_WWW_USER_CREATE=true
+      - _AIRFLOW_WWW_USER_USERNAME=admin
+      - _AIRFLOW_WWW_USER_PASSWORD=admin
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./data:/opt/airflow/data
+    networks:
+      - lambda-net
+    depends_on:
+      - airflow-postgres
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        airflow db migrate
+        airflow users create -r Admin -u admin -e admin@example.com -f admin -l admin -p admin || true
+        airflow connections add spark_default --conn-type spark --conn-host spark://spark-master --conn-port 7077 || true
+        echo "Airflow initialized"
+
+  airflow-webserver:
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    container_name: airflow-webserver
+    restart: always
+    ports:
+      - "8082:8080"
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@airflow-postgres/airflow
+      - AIRFLOW__CORE__FERNET_KEY=UKMzEm3yIuFYEq1y3-2FxPNWSVwRASpahmQ9kQfEr8E=
+      - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=false
+      - AIRFLOW__CORE__LOAD_EXAMPLES=false
+      - AIRFLOW__WEBSERVER__EXPOSE_CONFIG=true
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./data:/opt/airflow/data
+      - ./spark/apps:/opt/spark-apps
+    networks:
+      - lambda-net
+    depends_on:
+      - airflow-postgres
+      - airflow-init
+    command: webserver
+
+  airflow-scheduler:
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    container_name: airflow-scheduler
+    restart: always
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@airflow-postgres/airflow
+      - AIRFLOW__CORE__FERNET_KEY=UKMzEm3yIuFYEq1y3-2FxPNWSVwRASpahmQ9kQfEr8E=
+      - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=false
+      - AIRFLOW__CORE__LOAD_EXAMPLES=false
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/logs:/opt/airflow/logs
+      - ./data:/opt/airflow/data
+      - ./spark/apps:/opt/spark-apps
+    networks:
+      - lambda-net
+    depends_on:
+      - airflow-postgres
+      - airflow-init
+    command: scheduler
+
+  # ═══════════════════════════════════════════════════════════
+  # Kafka Producer - Simulates real-time 2018 data stream
+  # ═══════════════════════════════════════════════════════════
+  kafka-producer:
+    build:
+      context: ./kafka_producer
+      dockerfile: Dockerfile
+    container_name: kafka-producer
+    restart: on-failure
+    volumes:
+      - ./data:/data
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - KAFKA_TOPIC=flights-stream
+      - CSV_FILE=/data/2018.csv
+    networks:
+      - lambda-net
+    depends_on:
+      - kafka
+    profiles:
+      - manual  # Don't start automatically, triggered by Airflow
+
+  # ═══════════════════════════════════════════════════════════
+  # Streamlit - Analytics Dashboard
+  # ═══════════════════════════════════════════════════════════
+  streamlit:
+    build:
+      context: ./streamlit
+      dockerfile: Dockerfile
+    container_name: streamlit
+    restart: always
+    ports:
+      - "8501:8501"
+    environment:
+      - CLICKHOUSE_HOST=clickhouse
+      - CLICKHOUSE_PORT=9000
+    networks:
+      - lambda-net
+    depends_on:
+      - clickhouse
+
+# ═══════════════════════════════════════════════════════════
+# Volumes
+# ═══════════════════════════════════════════════════════════
+volumes:
+  hadoop_namenode:
+  hadoop_datanode:
+  clickhouse_data:
+  postgres_data:
+
+# ═══════════════════════════════════════════════════════════
+# Networks
+# ═══════════════════════════════════════════════════════════
+networks:
+  lambda-net:
+    driver: bridge
